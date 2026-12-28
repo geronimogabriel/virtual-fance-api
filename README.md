@@ -1,232 +1,121 @@
-# 🌐 Cerca Virtual – API Backend (Node.js + MongoDB + WebSockets + Expo Push)
+# Cerca Virtual: API
 
-Esta API recebe dados de telemetria dos dispositivos ESP32, armazena no MongoDB, gerencia cercas virtuais, e envia alertas em tempo real para o aplicativo móvel — mesmo quando o app está em segundo plano, usando Expo Push Notifications.
+API que recebe a posição de animais rastreados por GPS, guarda o histórico e avisa quando um deles sai da área definida.
 
----
+Faz parte do meu TCC na UNIP (2025), desenvolvido individualmente em três partes: **API** (este repositório), [aplicativo](https://github.com/geronimogabriel/virtual-fance-app) e [firmware](https://github.com/geronimogabriel/virtual-fance-firmware).
 
-## 🔧 Tecnologias Utilizadas
+**Tecnologias:** Node.js, Express, MongoDB (Mongoose), Socket.IO, Expo Push Notifications, Docker
 
-- Node.js + Express
+## Como funciona
 
-- MongoDB + Mongoose
+```mermaid
+flowchart TD
+    A["ESP32 envia a posição<br/>POST /telemetry"] --> B["Valida e salva no MongoDB"]
+    B --> E["Envia a posição por Socket.IO"]
+    B --> C{"Há algum app<br/>conectado?"}
+    C -->|"Sim"| D["O próprio app<br/>verifica as cercas"]
+    C -->|"Não"| F["A API verifica as cercas"]
+    F --> G["Se o animal saiu ou voltou:<br/>registra o alerta e envia push"]
+```
 
-- Docker + Docker Compose
+- **Cerca em qualquer formato:** cada área é um polígono de 3 ou mais pontos. O algoritmo *ray casting* decide se o animal está dentro dela.
+- **Sem excesso de avisos:** cada par de animal e cerca espera 30 segundos entre um alerta e outro.
 
-- WebSocket (ws)
+## Como rodar
 
-- Expo Push Notifications
-
-- Dotenv
-
-- CORS
-
-## 📡 Arquitetura Backend
+Com Docker, o MongoDB já sobe junto:
 
 ```bash
-ESP32 → HTTP POST /telemetry
-                   ↓
-                Backend
-   ┌─────────────────────────────────────────┐
-   │ Salva Telemetria no MongoDB             │
-   │ Calcula geofencing                      │
-   │ Se app está aberto → WebSocket          │
-   │ Se app está fechado → Expo Push         │
-   └─────────────────────────────────────────┘
-                         ↓
-                 Aplicativo Mobile
+git clone https://github.com/geronimogabriel/virtual-fance-api.git
+cd virtual-fance-api
+docker compose up --build
 ```
 
----
+A API fica em `http://localhost:3000`.
 
-## 📂 Estrutura do Projeto
+Sem Docker, você precisa do Node.js 20.19 ou mais recente e de um MongoDB em execução:
 
 ```bash
-/app
- ├── index.js                  # entrypoint
- ├── websocket.js
- ├── notification.js           # envio de push via Expo
- ├── controllers
- │     ├── telemetryController.js
- │     └── geofenceController.js
- ├── models
- │     ├── Telemetry.js
- │     ├── Geofence.js
- │     └── UserToken.js        # token push por usuário
- ├── utils
- │     └── geofenceCheck.js
- ├── database
- │     └── mongo.js
- └── .env
+npm install
+npm start
 ```
 
----
+### Variáveis de ambiente
 
-## 🚀 Como Executar
+Crie um arquivo `.env` na raiz:
 
-### 1️⃣ Clonar o projeto
+| Variável | Para que serve |
+|---|---|
+| `MONGO_URI` | Endereço do MongoDB. No Docker, já vem definido |
+| `EXPO_PUSH_TOKEN` | Token do celular que recebe os alertas. O app mostra esse token no console ao abrir |
+
+## Rotas
+
+| Método | Rota | O que faz |
+|---|---|---|
+| `POST` | `/telemetry` | Recebe a posição enviada pelo dispositivo |
+| `GET` | `/telemetry` | Histórico de posições. Filtros: `animalId`, `limit` |
+| `GET` | `/animals` | Animais vistos desde que a API iniciou |
+| `GET` | `/geofences` | Lista as cercas |
+| `POST` | `/geofences` | Cria uma cerca |
+| `PUT` | `/geofences/:id` | Atualiza uma cerca |
+| `DELETE` | `/geofences/:id` | Remove uma cerca |
+| `GET` | `/alerts` | Histórico de alertas. Filtros: `animalId`, `geofenceId`, `limit` |
+| `GET` | `/status` | Situação da API |
+
+### Teste sem o dispositivo
+
+Crie uma cerca:
 
 ```bash
-git clone https://github.com/usuario/cerca-virtual-api
-cd cerca-virtual-api
+curl -X POST http://localhost:3000/geofences \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "Pasto Norte",
+    "animalIds": ["esp32-01"],
+    "coordinates": [
+      { "latitude": -22.560, "longitude": -47.410 },
+      { "latitude": -22.560, "longitude": -47.400 },
+      { "latitude": -22.570, "longitude": -47.400 },
+      { "latitude": -22.570, "longitude": -47.410 }
+    ]
+  }'
 ```
 
-### 2️⃣ Configurar Docker
+Envie uma posição fora dela:
 
 ```bash
-docker-compose up --build
+curl -X POST http://localhost:3000/telemetry \
+  -H "Content-Type: application/json" \
+  -d '{ "id": "esp32-01", "lat": -22.580, "lon": -47.405, "spd": 2.1, "bat": 95 }'
 ```
 
-### 3️⃣ Criar arquivo .env
+Sem nenhum app conectado, a saída aparece em `GET /alerts`.
 
-```bash
-PORT=3000
-MONGO_URI=mongodb://mongo:27017/cerca-virtual
-EXPO_PROJECT_ID=SEU_PROJECT_ID_DO_EXPO
+### Eventos do Socket.IO
+
+| Evento | Direção | Conteúdo |
+|---|---|---|
+| `connection-status` | API → app | Confirma a conexão |
+| `telemetry` | API → app | Nova posição de um animal |
+| `request-history` | app → API | Pede o histórico de um animal |
+| `history-data` | API → app | Responde com o histórico |
+
+## Estrutura
+
+```
+index.js             servidor, rotas e Socket.IO
+notification.js      envio de push pelo Expo
+models/              cerca e histórico de alertas
+utils/geofence.js    cálculo de ponto dentro do polígono
 ```
 
----
+## Limitações e próximos passos
 
-## 🔌 Endpoints Principais
+Este é um protótipo acadêmico, ainda não preparado para produção.
 
-📍 POST /telemetry
-
-Recebe telemetria do ESP32.
-
-Exemplo:
-
-```json
-{
-  "id": "esp32-01",
-  "lat": -23.55,
-  "lon": -46.63,
-  "spd": 2.1,
-  "bat": 95
-}
-```
-
-O que o backend faz:
-
-- ✔ salva no MongoDB
-- ✔ envia para o app via WebSocket (se aberto)
-- ✔ aplica geofencing
-- ✔ envia expo push se app estiver em segundo plano
-
----
-
-## 📍 POST /geofences
-
-Cria uma cerca virtual.
-
-```json
-{
-  "name": "Pátio",
-  "coordinates": [
-    { "lat": -23.551, "lon": -46.632 },
-    { "lat": -23.552, "lon": -46.633 },
-    { "lat": -23.553, "lon": -46.631 }
-  ],
-  "radius": 150,
-  "deviceId": "esp32-01"
-}
-```
-
----
-
-## 📍 GET /geofences/:deviceId
-
-Retorna todas as cercas de um dispositivo.
-
-## 📍 POST /register-token
-
-Salva o Expo Push Token do usuário.
-
-Exemplo:
-
-```json
-{
-  "userId": "123",
-  "expoPushToken": "ExponentPushToken[xxxxxxxxxxx]"
-}
-```
-
----
-
-## 🔔 Envio de Notificações Push (Expo)
-
-O backend usa Expo Server SDK:
-
-```js
-sendPushNotification(token, {
-  title: "Alerta de Cerca Virtual",
-  body: "O dispositivo saiu da área segura!"
-});
-```
-
----
-
-## 🛰️ WebSocket
-
-Se o app estiver aberto, ele recebe:
-
-```json
-{
-  "type": "telemetry",
-  "id": "esp32-01",
-  "lat": -23.55,
-  "lon": -46.63,
-  "spd": 2.1
-}
-```
-
-## ❗ Geofencing
-
-O geofencing é executado no app, porém salva as coordenadas no mongo, para caso o app esteja offline / segundo plano, seja possível enviar a notificação.
-
-- ✔ se dentro da cerca → OK
-- ✔ se saiu → WebSocket (app aberto)
-
-- Expo Push (app fechado)
-
----
-
-## 🐳 Docker (API + MongoDB)
-
-Seu docker-compose.yml:
-
-version: "3.9"
-
-services:
-  api:
-    build: .
-    container_name: cerca_virtual_api
-    restart: always
-    ports:
-      - "3000:3000"
-    environment:
-      - MONGO_URI=mongodb://mongo:27017/cerca-virtual
-    depends_on:
-      - mongo
-
-  mongo:
-    image: mongo:6
-    restart: always
-    container_name: mongo_cerca_virtual
-    volumes:
-      - mongo_data:/data/db
-    ports:
-      - "27017:27017"
-
-  mongo-express:
-    image: mongo-express
-    restart: always
-    container_name: mongo_dashboard
-    ports:
-      - "8081:8081"
-    environment:
-      - ME_CONFIG_MONGODB_SERVER=mongo
-      - ME_CONFIG_MONGODB_PORT=27017
-      - ME_CONFIG_BASICAUTH_USERNAME=admin
-      - ME_CONFIG_BASICAUTH_PASSWORD=admin
-
-volumes:
-  mongo_data:
+- [ ] Adicionar autenticação: hoje todas as rotas são abertas
+- [ ] Enviar alertas a vários celulares, e não só ao token do `.env`
+- [ ] Guardar no banco o estado de cada animal, que hoje se perde ao reiniciar a API
+- [ ] Separar o `index.js` em rotas, controllers e serviços
+- [ ] Criar testes automatizados, começando pelo cálculo da cerca
